@@ -1,0 +1,13 @@
+[Unit]
+Description=Sealed chat relay
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/jutella
+Environment=ORIGIN=https://chat.example.com
+ExecStart=/opt/jutella/venv/bin/python server.py
+DynamicUser=yes
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

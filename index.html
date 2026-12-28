@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sealed chat</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e9eef2,#17222d);--ink:light-dark(#17222d,#e9eef2);--seal:light-dark(#1f5f8b,#8cc7ee)}
+body{margin:0 auto;max-width:40rem;height:100dvh;display:flex;flex-direction:column;padding:1rem;box-sizing:border-box;background:var(--bg);color:var(--ink);font:1rem/1.5 ui-sans-serif,system-ui,sans-serif}
+h1{font-size:1.25rem;margin:0}#status{color:var(--seal);margin:0}
+#log{flex:1;overflow-y:auto;overflow-wrap:anywhere;white-space:pre-wrap}
+form{display:flex;gap:.5rem}input{flex:1;min-width:0}
+input,button{font:inherit;padding:.5rem;border:1px solid var(--seal);border-radius:4px}
+[hidden]{display:none}
+</style>
+<h1>Sealed chat</h1>
+<p id="status">Enter the same passphrase as the people you want to talk to.</p>
+<form id="join">
+  <input id="name" placeholder="Your name" maxlength="30" required>
+  <input id="pass" type="password" placeholder="Passphrase" minlength="16" required>
+  <button type="button" id="gen">Generate</button>
+  <button>Join</button>
+</form>
+<div id="log" role="log"></div>
+<form id="send" hidden>
+  <input id="text" placeholder="Message" maxlength="1000" autocomplete="off" required>
+  <button>Send</button>
+</form>
+<script>
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = a => btoa(String.fromCharCode(...new Uint8Array(a)));
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const seen = new Set();
+let ws, key, room, queue = Promise.resolve();
+
+$("gen").onclick = () => {
+  $("pass").value = b64(crypto.getRandomValues(new Uint8Array(18)));
+  $("pass").type = "text";
+};
+
+$("join").onsubmit = async e => {
+  e.preventDefault();
+  if (!window.isSecureContext) return $("status").textContent = "Open this page over HTTPS.";
+  $("join").hidden = true;
+  $("status").textContent = "Deriving key…";
+  const base = await crypto.subtle.importKey("raw", enc.encode($("pass").value), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    {name: "PBKDF2", hash: "SHA-256", salt: enc.encode("sealed-chat-v1"), iterations: 600000}, base, 512);
+  // First half names the room (server sees it), second half encrypts (never sent)
+  room = Array.from(new Uint8Array(bits, 0, 32), b => b.toString(16).padStart(2, "0")).join("");
+  key = await crypto.subtle.importKey("raw", bits.slice(32), "AES-GCM", false, ["encrypt", "decrypt"]);
+  $("pass").value = "";
+  connect();
+};
+
+function connect() {
+  ws = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws");
+  ws.onopen = () => {
+    ws.send(room);
+    $("status").textContent = "Connected. Messages are encrypted in your browser.";
+    $("send").hidden = false;
+  };
+  ws.onmessage = e => queue = queue.then(() => show(e.data));
+  ws.onclose = () => {
+    $("status").textContent = "Disconnected. Reconnecting…";
+    setTimeout(connect, 2000);
+  };
+}
+
+async function show(data) {
+  try {
+    const {iv, ct} = JSON.parse(data);
+    const m = JSON.parse(dec.decode(await crypto.subtle.decrypt({name: "AES-GCM", iv: unb64(iv)}, key, unb64(ct))));
+    if (seen.has(m.id)) return;
+    seen.add(m.id);
+    const line = document.createElement("div");
+    line.textContent = `${new Date(m.at).toLocaleTimeString([], {timeStyle: "short"})}  ${m.name}: ${m.text}`;
+    $("log").append(line);
+    line.scrollIntoView();
+  } catch { /* ignore anything that fails to decrypt */ }
+}
+
+$("send").onsubmit = async e => {
+  e.preventDefault();
+  if (ws.readyState !== WebSocket.OPEN) return;
+  const text = $("text").value;
+  $("text").value = "";
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const body = JSON.stringify({id: crypto.randomUUID(), at: Date.now(), name: $("name").value, text});
+  const ct = await crypto.subtle.encrypt({name: "AES-GCM", iv}, key, enc.encode(body));
+  ws.send(JSON.stringify({iv: b64(iv), ct: b64(ct)}));
+};
+</script>
+</html>
