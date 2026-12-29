@@ -1,12 +1,13 @@
 [Unit]
-Description=Sealed chat relay
+Description=Jutella relay
 After=network.target
 
 [Service]
 WorkingDirectory=/opt/jutella
-Environment=ORIGIN=https://chat.example.com
-ExecStart=/opt/jutella/venv/bin/python server.py
+Environment=DENO_DIR=/tmp/deno
+ExecStart=/usr/local/bin/deno run --no-config --no-prompt --allow-net=127.0.0.1:8765 relay.ts
 DynamicUser=yes
+PrivateTmp=yes
 Restart=always
 
 [Install]

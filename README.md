@@ -1,24 +1,94 @@
-# `jutella`
+# jutella
 
-A small end-to-end encrypted chat. Needs Python 3.9+, nginx and a domain (browser crypto requires HTTPS).
+A minimal end-to-end encrypted terminal chat using MLS, in TypeScript on Deno.
 
-## Deploy (Ubuntu/Debian)
-Replace `chat.example.com` in `chat.service` and `nginx.conf`, then from this folder:
+**Experimental and not audited.** Don't use it for anything sensitive.
 
-    sudo apt install nginx python3-venv certbot python3-certbot-nginx
-    sudo cp -r . /opt/jutella
-    sudo python3 -m venv /opt/jutella/venv
-    sudo /opt/jutella/venv/bin/pip install "websockets>=13"
-    sudo cp chat.service /etc/systemd/system/
-    sudo systemctl enable --now chat
-    sudo cp nginx.conf /etc/nginx/conf.d/chat.conf
+| File | What it does |
+|---|---|
+| `jutella.ts` | CLI client |
+| `crypto.ts` | All MLS code (`ts-mls`) |
+| `relay.ts` | Forwards messages between clients, stores nothing |
+| `deno.json` | Pins dependencies |
+| `jutella.service` | systemd unit for the relay |
+
+## Test locally
+
+Install [Deno](https://deno.com) 2 (tested with 2.9.10). The first client run downloads the dependencies.
+
+Open three terminals in this folder:
+
+    # 1: relay
+    deno run --allow-net relay.ts
+
+    # 2: room creator (start before anyone joins)
+    deno run --allow-net jutella.ts --name ana --room den --create
+
+    # 3: joiner
+    deno run --allow-net jutella.ts --name bo --room den
+
+Then check:
+
+1. Ana sees Bo's fingerprint. Compare it with the one in Bo's terminal, then type `/invite 0` as Ana.
+2. Bo compares Ana's fingerprint with the one in Ana's terminal.
+3. Send messages both ways.
+4. Start a third client named `cy` and invite it with `/invite 1`.
+5. As Ana, type `/remove` followed by Bo's fingerprint without spaces. Send another message: Cy should read it and Bo should not.
+
+Type-check with `deno check jutella.ts relay.ts crypto.ts`. Ctrl+D quits a client.
+
+## Deploy the relay
+
+You need an Ubuntu or Debian server and a domain pointing to it. Replace `chat.example.com` below. Run these from this folder:
+
+    sudo apt install nginx certbot python3-certbot-nginx curl unzip
+    curl -fsSL https://deno.land/install.sh | sudo DENO_INSTALL=/usr/local sh
+    sudo mkdir -p /opt/jutella
+    sudo cp relay.ts /opt/jutella/
+    sudo cp jutella.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now jutella
+
+Create `/etc/nginx/conf.d/jutella.conf`:
+
+    server {
+        listen 80;
+        server_name chat.example.com;
+
+        location = /ws {
+            proxy_pass http://127.0.0.1:8765;
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+            proxy_read_timeout 1h;
+        }
+    }
+
+Add TLS and reload:
+
     sudo certbot --nginx -d chat.example.com
-    sudo systemctl reload nginx
+    sudo nginx -t && sudo systemctl reload nginx
 
-## Security limits
-- Whoever controls the server can serve altered JavaScript and steal passphrases.
-- Use a generated passphrase and share it over another secure channel.
-- Anyone with the passphrase can read history and post under any name.
-- No forward secrecy: a leaked passphrase exposes recorded messages.
-- The server sees IPs, timing and message sizes, and can drop or replay messages.
-- Not audited. History is in memory and clears on restart.
+If the first web app is still configured for this domain, remove its nginx config and stop its `chat` service, which uses the same port.
+
+## Connect
+
+Each person needs Deno and this folder on their own computer:
+
+    deno run --allow-net jutella.ts --name ana --room den --create --relay wss://chat.example.com/ws
+    deno run --allow-net jutella.ts --name bo --room den --relay wss://chat.example.com/ws
+
+## Troubleshooting
+
+- **Relay won't start:** `journalctl -u jutella -n 50`. Check that nothing else is using port 8765.
+- **Joiner waits forever:** the creator must already be connected. Restart the joiner.
+- **Disconnected after a quiet hour:** that's the nginx timeout. There is no reconnect yet.
+
+## Limits
+
+- Keys live in memory. Quitting means a new identity and a new invite. If the creator quits, everyone should restart.
+- Only the creator can invite or remove.
+- No history, offline delivery or reconnect.
+- Anyone can connect to the relay and send join requests, so check every fingerprint.
+- The relay can see room names, names in join requests, IP addresses, timing and message sizes.
+- Only the `ts-mls` backend exists. OpenMLS still needs a wrapper.

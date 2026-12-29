@@ -1,0 +1,7 @@
+{
+  "nodeModulesDir": "auto",
+  "imports": {
+    "ts-mls": "npm:ts-mls@2.0.1",
+    "@noble/hashes": "npm:@noble/hashes@2.5.1"
+  }
+}
