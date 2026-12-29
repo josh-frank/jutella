@@ -10,6 +10,7 @@ A minimal end-to-end encrypted terminal chat using MLS, in TypeScript on Deno.
 | `crypto.ts` | All MLS code (`ts-mls`) |
 | `relay.ts` | Forwards messages between clients, stores nothing |
 | `deno.json` | Pins dependencies |
+| `test.ts` | Tests |
 | `jutella.service` | systemd unit for the relay |
 
 ## Test locally
@@ -34,6 +35,8 @@ Then check:
 3. Send messages both ways.
 4. Start a third client named `cy` (with the same `--creator`) and invite it with `/invite 1`.
 5. As Ana, type `/remove` followed by Bo's fingerprint without spaces. Send another message: Cy should read it and Bo should not.
+
+Run the tests with `deno test --allow-net --allow-run test.ts` (port 8765 must be free).
 
 Type-check with `deno check jutella.ts relay.ts crypto.ts`. Ctrl+D quits a client.
 
@@ -89,7 +92,9 @@ Ana sends her fingerprint to joiners over a channel you trust, not through this 
 ## Limits
 
 - Keys live in memory. Quitting means a new identity and a new invite. If the creator quits, everyone should restart.
-- Only the creator can invite or remove.
+- Only the creator can invite or remove. Invites carry the creator's signature.
+- The relay allows 500 connections, 32 per room. Someone can still fill a room and lock others out.
+- The 4-character tag next to a name is a visual hint, not proof of identity.
 - No history, offline delivery or reconnect.
 - Anyone can connect to the relay and send join requests, so check every fingerprint.
 - The relay can see room names, names in join requests, IP addresses, timing and message sizes.

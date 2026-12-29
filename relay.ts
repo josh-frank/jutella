@@ -1,9 +1,13 @@
 // Blind relay: forwards to everyone else in the room, in arrival order. Stores nothing.
 const rooms = new Map<string, Set<WebSocket>>();
+const MAX_CONNECTIONS = 500, MAX_ROOM = 32;
+let connections = 0;
 
 Deno.serve({ hostname: "127.0.0.1", port: 8765 }, (req) => {
   if (req.headers.get("upgrade") !== "websocket") return new Response("jutella relay", { status: 426 });
+  if (connections >= MAX_CONNECTIONS) return new Response("relay full", { status: 503 });
   const { socket, response } = Deno.upgradeWebSocket(req);
+  connections++;
   let room = "";
   let tokens = 20, last = Date.now();
 
@@ -16,8 +20,10 @@ Deno.serve({ hostname: "127.0.0.1", port: 8765 }, (req) => {
       const msg = JSON.parse(data);
       if (!room) {
         if (typeof msg.room !== "string" || !msg.room) return socket.close(1008);
+        const peers = rooms.get(msg.room) ?? new Set();
+        if (peers.size >= MAX_ROOM) return socket.close(1008, "room full");
         room = msg.room;
-        rooms.set(room, (rooms.get(room) ?? new Set()).add(socket));
+        rooms.set(room, peers.add(socket));
       }
     } catch {
       return socket.close(1008);
@@ -27,6 +33,7 @@ Deno.serve({ hostname: "127.0.0.1", port: 8765 }, (req) => {
     }
   };
   socket.onclose = () => {
+    connections--;
     rooms.get(room)?.delete(socket);
     if (!rooms.get(room)?.size) rooms.delete(room);
   };

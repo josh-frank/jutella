@@ -17,7 +17,7 @@ export interface Mls {
   join(welcome: Uint8Array, creator: string): Promise<boolean>; // false: meant for someone else
   remove(fingerprint: string): Promise<Uint8Array>; // returns a commit
   encrypt(text: string): Promise<Uint8Array>;
-  receive(data: Uint8Array): Promise<{ from: string; text: string } | null>; // null: commit
+  receive(data: Uint8Array): Promise<{ from: string; fingerprint: string; text: string } | null>; // null: commit
 }
 
 const BACKENDS: Record<string, () => Promise<{ open(name: string): Promise<Mls> }>> = {
@@ -74,7 +74,7 @@ const pace = async () => {
 const send = (type: string, data?: Uint8Array) => {
   refill();
   tokens--;
-  ws.send(JSON.stringify({ v: 1, room: args.room, type, data: data && Buffer.from(data).toString("base64") }));
+  ws.send(JSON.stringify({ v: 2, room: args.room, type, data: data && Buffer.from(data).toString("base64") }));
 };
 
 // MLS state changes must happen one at a time
@@ -96,7 +96,7 @@ ws.onopen = () =>
 ws.onmessage = (event) =>
   serial(async () => {
     const msg = JSON.parse(event.data);
-    if (msg.v !== 1) throw new Error("protocol mismatch, please upgrade");
+    if (msg.v !== 2) throw new Error("protocol mismatch, please upgrade");
     const data = new Uint8Array(Buffer.from(msg.data ?? "", "base64"));
 
     if (msg.type === "keypackage" && args.create) {
@@ -111,7 +111,7 @@ ws.onmessage = (event) =>
       }
     } else if ((msg.type === "commit" || msg.type === "message") && joined) {
       const m = await announce(() => mls.receive(data));
-      if (m) console.log(`${clean(m.from)}: ${clean(m.text)}`);
+      if (m) console.log(`${clean(m.from)} [${m.fingerprint.slice(0, 4)}]: ${clean(m.text)}`);
     }
   });
 

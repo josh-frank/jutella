@@ -9,6 +9,9 @@ const print = (key: Uint8Array) => createHash("sha256").update(key).digest("hex"
 const compact = (fingerprint: string) => fingerprint.replace(/\s/g, "").toLowerCase();
 const who = (leaf: any) => ({ name: text(leaf.credential.identity), fingerprint: print(leaf.signaturePublicKey) });
 const pack = (msg: any) => m.encode(m.mlsMessageEncoder, msg);
+// What the creator signs: a fixed label, then the welcome
+const signed = (welcome: Uint8Array) => new Uint8Array([...utf8("jutella welcome v1"), ...welcome]);
+const SIGNATURE = 64; // Ed25519
 function unpack(data: Uint8Array): any {
   const msg = m.decode(m.mlsMessageDecoder, data);
   if (!msg) throw new Error("undecodable message");
@@ -51,13 +54,16 @@ export async function open(name: string): Promise<Mls> {
     invite: async (data) => {
       const proposal = await m.processKeyPackage({ context, state, keyPackage: unpack(data).keyPackage });
       const result = await commit(proposal);
-      return { commit: pack(result.commit), welcome: pack(result.welcome) };
+      const welcome = pack(result.welcome);
+      const signature = await cipherSuite.signature.sign(me.privatePackage.signaturePrivateKey, signed(welcome));
+      return { commit: pack(result.commit), welcome: new Uint8Array([...signature, ...welcome]) };
     },
     join: async (data, creator) => {
+      const signature = data.slice(0, SIGNATURE), welcome = data.slice(SIGNATURE);
       let joined: m.ClientState;
       try {
         joined = await m.joinGroup({
-          context, welcome: unpack(data).welcome, keyPackage: me.publicPackage, privateKeys: me.privatePackage,
+          context, welcome: unpack(welcome).welcome, keyPackage: me.publicPackage, privateKeys: me.privatePackage,
         });
       } catch {
         return false; // not addressed to us, or invalid
@@ -65,6 +71,10 @@ export async function open(name: string): Promise<Mls> {
       const first: any = joined.ratchetTree[0];
       if (!first || compact(who(first.leaf).fingerprint) !== compact(creator)) {
         throw new Error("ignored an invite to a room not created by --creator");
+      }
+      // Being in the tree is not enough: the creator must have sent this invite
+      if (!await cipherSuite.signature.verify(first.leaf.signaturePublicKey, signed(welcome), signature)) {
+        throw new Error("ignored an invite not signed by --creator");
       }
       state = joined;
       return true;
@@ -94,7 +104,7 @@ export async function open(name: string): Promise<Mls> {
         return null;
       }
       const from = leaves().find((l) => l.index === result.senderLeafIndex);
-      return { from: from?.name ?? "?", text: text(result.message) };
+      return { from: from?.name ?? "?", fingerprint: from?.fingerprint ?? "?", text: text(result.message) };
     },
   };
 }
