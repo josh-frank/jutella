@@ -11,7 +11,7 @@ Deno.serve({ hostname: "127.0.0.1", port: 8765 }, (req) => {
     const now = Date.now();
     tokens = Math.min(20, tokens + (now - last) / 1000);
     last = now;
-    if (typeof data !== "string" || data.length > 65536 || tokens-- < 1) return socket.close(1008);
+    if (typeof data !== "string" || data.length > 1_048_576 || tokens-- < 1) return socket.close(1008);
     try {
       const msg = JSON.parse(data);
       if (!room) {

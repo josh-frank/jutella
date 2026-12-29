@@ -6,6 +6,7 @@ import type { Mls } from "./jutella.ts";
 const utf8 = (s: string) => new TextEncoder().encode(s);
 const text = (b: Uint8Array) => new TextDecoder().decode(b);
 const print = (key: Uint8Array) => createHash("sha256").update(key).digest("hex").slice(0, 32).match(/.{4}/g)!.join(" ");
+const compact = (fingerprint: string) => fingerprint.replace(/\s/g, "").toLowerCase();
 const who = (leaf: any) => ({ name: text(leaf.credential.identity), fingerprint: print(leaf.signaturePublicKey) });
 const pack = (msg: any) => m.encode(m.mlsMessageEncoder, msg);
 function unpack(data: Uint8Array): any {
@@ -52,19 +53,25 @@ export async function open(name: string): Promise<Mls> {
       const result = await commit(proposal);
       return { commit: pack(result.commit), welcome: pack(result.welcome) };
     },
-    join: async (data) => {
+    join: async (data, creator) => {
+      let joined: m.ClientState;
       try {
-        state = await m.joinGroup({
+        joined = await m.joinGroup({
           context, welcome: unpack(data).welcome, keyPackage: me.publicPackage, privateKeys: me.privatePackage,
         });
-        return true;
       } catch {
         return false; // not addressed to us, or invalid
       }
+      const first: any = joined.ratchetTree[0];
+      if (!first || compact(who(first.leaf).fingerprint) !== compact(creator)) {
+        throw new Error("ignored an invite to a room not created by --creator");
+      }
+      state = joined;
+      return true;
     },
     remove: async (fingerprint) => {
-      const target = leaves().find((l) => l.fingerprint.replaceAll(" ", "").startsWith(fingerprint));
-      if (!fingerprint || !target) throw new Error("no member with that fingerprint");
+      const target = leaves().find((l) => compact(l.fingerprint) === compact(fingerprint));
+      if (!target) throw new Error("no member with that fingerprint (give all of it)");
       const result = await commit({ proposalType: m.defaultProposalTypes.remove, remove: { removed: target.index } });
       return pack(result.commit);
     },
@@ -75,11 +82,17 @@ export async function open(name: string): Promise<Mls> {
       return pack(result.message);
     },
     receive: async (data) => {
-      const result = await m.processMessage({ context, state, message: unpack(data) });
+      // Only the creator (leaf 0) may change membership
+      const callback: m.IncomingMessageCallback = (i) =>
+        i.kind === "commit" && i.senderLeafIndex === 0 ? "accept" : "reject";
+      const result = await m.processMessage({ context, state, message: unpack(data), callback });
       state = result.newState;
       result.consumed.forEach(m.zeroOutUint8Array);
       if (state.groupActiveState.kind === "removedFromGroup") throw new Error("you were removed from the room");
-      if (result.kind !== "applicationMessage") return null;
+      if (result.kind !== "applicationMessage") {
+        if (result.actionTaken === "reject") throw new Error("rejected a membership change not made by the creator");
+        return null;
+      }
       const from = leaves().find((l) => l.index === result.senderLeafIndex);
       return { from: from?.name ?? "?", text: text(result.message) };
     },

@@ -24,15 +24,15 @@ Open three terminals in this folder:
     # 2: room creator (start before anyone joins)
     deno run --allow-net jutella.ts --name ana --room den --create
 
-    # 3: joiner
-    deno run --allow-net jutella.ts --name bo --room den
+    # 3: joiner (use the --creator value printed by terminal 2)
+    deno run --allow-net jutella.ts --name bo --room den --creator FINGERPRINT
 
 Then check:
 
 1. Ana sees Bo's fingerprint. Compare it with the one in Bo's terminal, then type `/invite 0` as Ana.
 2. Bo compares Ana's fingerprint with the one in Ana's terminal.
 3. Send messages both ways.
-4. Start a third client named `cy` and invite it with `/invite 1`.
+4. Start a third client named `cy` (with the same `--creator`) and invite it with `/invite 1`.
 5. As Ana, type `/remove` followed by Bo's fingerprint without spaces. Send another message: Cy should read it and Bo should not.
 
 Type-check with `deno check jutella.ts relay.ts crypto.ts`. Ctrl+D quits a client.
@@ -76,7 +76,9 @@ If the first web app is still configured for this domain, remove its nginx confi
 Each person needs Deno and this folder on their own computer:
 
     deno run --allow-net jutella.ts --name ana --room den --create --relay wss://chat.example.com/ws
-    deno run --allow-net jutella.ts --name bo --room den --relay wss://chat.example.com/ws
+    deno run --allow-net jutella.ts --name bo --room den --creator FINGERPRINT --relay wss://chat.example.com/ws
+
+Ana sends her fingerprint to joiners over a channel you trust, not through this chat.
 
 ## Troubleshooting
 

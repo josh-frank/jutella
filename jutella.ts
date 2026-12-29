@@ -1,6 +1,6 @@
 // jutella.ts: experimental, not audited
 // deno run --allow-net jutella.ts --name ana --room den --create
-// deno run --allow-net jutella.ts --name bo  --room den
+// deno run --allow-net jutella.ts --name bo  --room den --creator <ana's fingerprint>
 import { parseArgs } from "node:util";
 import { createInterface } from "node:readline";
 import { Buffer } from "node:buffer";
@@ -14,7 +14,7 @@ export interface Mls {
   createRoom(room: string): Promise<void>;
   inspect(keyPackage: Uint8Array): Promise<{ name: string; fingerprint: string }>;
   invite(keyPackage: Uint8Array): Promise<{ commit: Uint8Array; welcome: Uint8Array }>;
-  join(welcome: Uint8Array): Promise<boolean>; // false: meant for someone else
+  join(welcome: Uint8Array, creator: string): Promise<boolean>; // false: meant for someone else
   remove(fingerprint: string): Promise<Uint8Array>; // returns a commit
   encrypt(text: string): Promise<Uint8Array>;
   receive(data: Uint8Array): Promise<{ from: string; text: string } | null>; // null: commit
@@ -30,12 +30,13 @@ const { values: args } = parseArgs({
     name: { type: "string" },
     room: { type: "string" },
     create: { type: "boolean", default: false },
+    creator: { type: "string" },
     mls: { type: "string", default: "ts-mls" },
     relay: { type: "string", default: "ws://127.0.0.1:8765" },
   },
 });
-if (!args.name || !args.room || !Object.hasOwn(BACKENDS, args.mls)) {
-  console.error("usage: jutella --name N --room R [--create] [--mls ts-mls] [--relay URL]");
+if (!args.name || !args.room || (!args.create && !args.creator) || !Object.hasOwn(BACKENDS, args.mls)) {
+  console.error("usage: jutella --name N --room R (--create | --creator FINGERPRINT) [--mls ts-mls] [--relay URL]");
   Deno.exit(1);
 }
 
@@ -47,10 +48,34 @@ if (joined) await mls.createRoom(args.room);
 const clean = (s: string) => s.replace(/\p{C}/gu, "");
 const pending: Uint8Array[] = []; // key packages waiting for approval
 
+// Run a membership change, then say who came and went
+const announce = async <T>(change: () => Promise<T>): Promise<T> => {
+  const before = mls.members();
+  const result = await change();
+  const after = mls.members();
+  const missing = (from: typeof before, p: typeof before[number]) => !from.some((q) => q.fingerprint === p.fingerprint);
+  for (const p of after.filter((p) => missing(before, p))) console.log(`+ ${clean(p.name)} joined: ${p.fingerprint}`);
+  for (const p of before.filter((p) => missing(after, p))) console.log(`- ${clean(p.name)} removed: ${p.fingerprint}`);
+  return result;
+};
+
 // The relay contract: forward to everyone else in the room, in one order, no echo
 const ws = new WebSocket(args.relay);
-const send = (type: string, data?: Uint8Array) =>
+// Stay under the relay's rate limit (20 burst, then 1 per second), with some margin
+let tokens = 10, last = Date.now();
+const refill = () => {
+  const now = Date.now();
+  tokens = Math.min(10, tokens + (now - last) / 1100);
+  last = now;
+};
+const pace = async () => {
+  for (refill(); tokens < 2; refill()) await new Promise((done) => setTimeout(done, 200));
+};
+const send = (type: string, data?: Uint8Array) => {
+  refill();
+  tokens--;
   ws.send(JSON.stringify({ v: 1, room: args.room, type, data: data && Buffer.from(data).toString("base64") }));
+};
 
 // MLS state changes must happen one at a time
 let queue: Promise<unknown> = Promise.resolve();
@@ -61,6 +86,7 @@ ws.onopen = () =>
   serial(async () => {
     send("hello");
     console.log(`backend: ${args.mls}\nyour fingerprint: ${mls.fingerprint()}`);
+    if (joined) console.log(`joiners need: --creator ${mls.fingerprint().replaceAll(" ", "")}`);
     if (!joined) {
       send("keypackage", await mls.keyPackage());
       console.log("waiting for an invite...");
@@ -78,13 +104,13 @@ ws.onmessage = (event) =>
       const n = pending.push(data) - 1;
       console.log(`${clean(who.name)} wants in: ${who.fingerprint}\ncheck it with them, then /invite ${n}`);
     } else if (msg.type === "welcome" && !joined) {
-      joined = await mls.join(data);
+      joined = await mls.join(data, args.creator!);
       if (joined) {
         console.log("joined. Check these fingerprints with their owners:");
         for (const p of mls.members()) console.log(`  ${clean(p.name)}: ${p.fingerprint}`);
       }
     } else if ((msg.type === "commit" || msg.type === "message") && joined) {
-      const m = await mls.receive(data);
+      const m = await announce(() => mls.receive(data));
       if (m) console.log(`${clean(m.from)}: ${clean(m.text)}`);
     }
   });
@@ -98,19 +124,21 @@ const lines = createInterface({ input: process.stdin });
 
 // Only the room creator changes membership, so commits never collide
 for await (const line of lines) {
+  await pace(); // outside the queue, so incoming messages keep flowing
   await serial(async () => {
-    const [cmd, arg] = line.split(" ");
+    const [cmd, ...rest] = line.split(" ");
+    const arg = rest.join("");
     if (!joined || ws.readyState !== WebSocket.OPEN) throw new Error("not in the room yet");
 
     if (cmd === "/invite" && args.create) {
       const kp = pending[Number(arg)];
       if (!kp) throw new Error("no such request");
-      const { commit, welcome } = await mls.invite(kp);
+      const { commit, welcome } = await announce(() => mls.invite(kp));
       send("commit", commit);
       send("welcome", welcome);
       delete pending[Number(arg)];
     } else if (cmd === "/remove" && args.create) {
-      send("commit", await mls.remove(arg));
+      send("commit", await announce(() => mls.remove(arg)));
     } else if (cmd.startsWith("/")) {
       throw new Error("unknown or creator-only command");
     } else if (line) {
