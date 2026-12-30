@@ -64,6 +64,20 @@ Deno.test("an invite from a removed member is refused", async () => {
   assert.equal(await bo.join(real.welcome, ana.fingerprint()), true);
 });
 
+Deno.test("old-epoch messages are dropped", async () => {
+  const { ana, bo, cy } = await room();
+  await bo.join((await ana.invite(await bo.keyPackage())).welcome, ana.fingerprint());
+
+  // Held back until Cy has taken over Bo's leaf
+  const held = await bo.encrypt("held");
+  await ana.remove(bo.fingerprint());
+  // Bo never saw the removal and keeps sending
+  const late = await bo.encrypt("still here");
+  await assert.rejects(ana.receive(late), /old epoch/);
+  await ana.invite(await cy.keyPackage());
+  await assert.rejects(ana.receive(held), /old epoch/);
+});
+
 Deno.test("relay limits room size", async () => {
   const relay = new Deno.Command(Deno.execPath(), { args: ["run", "--allow-net", "relay.ts"], stdout: "null", stderr: "null" }).spawn();
   const sockets: WebSocket[] = [];

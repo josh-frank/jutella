@@ -131,7 +131,7 @@ for await (const line of lines) {
     if (!joined || ws.readyState !== WebSocket.OPEN) throw new Error("not in the room yet");
 
     if (cmd === "/invite" && args.create) {
-      const kp = pending[Number(arg)];
+      const kp = /^\d+$/.test(arg) ? pending[Number(arg)] : undefined; // Number("") is 0
       if (!kp) throw new Error("no such request");
       const { commit, welcome } = await announce(() => mls.invite(kp));
       send("commit", commit);

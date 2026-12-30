@@ -95,7 +95,13 @@ export async function open(name: string): Promise<Mls> {
       // Only the creator (leaf 0) may change membership
       const callback: m.IncomingMessageCallback = (i) =>
         i.kind === "commit" && i.senderLeafIndex === 0 ? "accept" : "reject";
-      const result = await m.processMessage({ context, state, message: unpack(data), callback });
+      // ts-mls can still decrypt recent epochs, but their leaf numbers may belong to
+      // someone else by now, or to a removed member. Only take the current epoch.
+      const msg = unpack(data);
+      if (msg.privateMessage && msg.privateMessage.epoch !== state.groupContext.epoch) {
+        throw new Error("dropped a message from an old epoch");
+      }
+      const result = await m.processMessage({ context, state, message: msg, callback });
       state = result.newState;
       result.consumed.forEach(m.zeroOutUint8Array);
       if (state.groupActiveState.kind === "removedFromGroup") throw new Error("you were removed from the room");

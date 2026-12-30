@@ -96,6 +96,19 @@ Ana sends her fingerprint to joiners over a channel you trust, not through this 
 - The relay allows 500 connections, 32 per room. Someone can still fill a room and lock others out.
 - The 4-character tag next to a name is a visual hint, not proof of identity.
 - No history, offline delivery or reconnect.
+- Messages still in flight when someone is invited or removed are dropped.
 - Anyone can connect to the relay and send join requests, so check every fingerprint.
 - The relay can see room names, names in join requests, IP addresses, timing and message sizes.
 - Only the `ts-mls` backend exists. OpenMLS still needs a wrapper.
+## To-do
+
+| Feature | What it takes here |
+|---|---|
+| Encrypted sqlite db ||
+| Persistent identity | Small: store the signature key |
+| Changed-key warnings and "verified" contacts | Small: a contacts table |
+| Forward secrecy | Mostly there, but old keys must really be deleted from disk |
+| Key refreshing | Medium: periodic commits |
+| Offline delivery | Large: the relay needs an ordered queue |
+| Disappearing messages | Small, but it can't force others to delete |
+| Multiple devices | Large: each device is its own group member |
