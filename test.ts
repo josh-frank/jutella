@@ -138,6 +138,13 @@ Deno.test("an update that loses the race is ignored and can be retried", async (
   assert.equal(await text(cy.receive(await bo.encrypt("ok"))), "ok");
 });
 
+Deno.test("a welcome cannot be opened a second time", async () => {
+  const { ana, bo } = await room();
+  const { welcome } = await ana.invite(await bo.keyPackage());
+  assert.equal(await bo.join(welcome, ana.fingerprint()), true);
+  assert.equal(await bo.join(welcome, ana.fingerprint()), false);
+});
+
 Deno.test("relay limits room size", async () => {
   const relay = new Deno.Command(Deno.execPath(), { args: ["run", "--allow-net", "relay.ts"], stdout: "null", stderr: "null" }).spawn();
   const sockets: WebSocket[] = [];

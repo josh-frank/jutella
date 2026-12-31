@@ -22,7 +22,7 @@ export async function open(name: string): Promise<Mls> {
   const cipherSuite = await m.getCiphersuiteImpl("MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519");
   // Accepts any credential: trust comes from people comparing fingerprints
   const context = { cipherSuite, authService: m.unsafeTestingAuthenticationService };
-  const me = await m.generateKeyPackage({
+  const me: { publicPackage: m.KeyPackage; privatePackage?: m.PrivateKeyPackage } = await m.generateKeyPackage({
     credential: { credentialType: m.defaultCredentialTypes.basic, identity: utf8(name) },
     cipherSuite,
   });
@@ -37,6 +37,13 @@ export async function open(name: string): Promise<Mls> {
     state.ratchetTree.flatMap((node: any, i: number) =>
       i % 2 === 0 && node ? [{ index: i / 2, ...who(node.leaf) }] : []
     );
+  // A KeyPackage is good for one group. Once we are in it, the init key has no further use,
+  // and keeping it would let anyone who reads our memory reopen a recorded welcome.
+  const forgetKeyPackage = () => {
+    m.zeroOutUint8Array(me.privatePackage!.initPrivateKey);
+    // The leaf and signature keys live on in the group state, so only drop these references
+    delete me.privatePackage;
+  };
   const roster = () => leaves().map((l) => `${l.index}:${l.fingerprint}`).join();
   async function commit(proposal?: m.Proposal) {
     const before = roster();
@@ -55,18 +62,20 @@ export async function open(name: string): Promise<Mls> {
       pack({ version: m.protocolVersions.mls10, wireformat: m.wireformats.mls_key_package, keyPackage: me.publicPackage }),
     createRoom: async (room) => {
       state = await m.createGroup({
-        context, groupId: utf8(room), keyPackage: me.publicPackage, privateKeyPackage: me.privatePackage,
+        context, groupId: utf8(room), keyPackage: me.publicPackage, privateKeyPackage: me.privatePackage!,
       });
+      forgetKeyPackage();
     },
     inspect: async (data) => who(unpack(data).keyPackage.leafNode),
     invite: async (data) => {
       const proposal = await m.processKeyPackage({ context, state, keyPackage: unpack(data).keyPackage });
       const result = await commit(proposal);
       const welcome = pack(result.welcome);
-      const signature = await cipherSuite.signature.sign(me.privatePackage.signaturePrivateKey, signed(welcome));
+      const signature = await cipherSuite.signature.sign(state.signaturePrivateKey, signed(welcome));
       return { commit: pack(result.commit), welcome: new Uint8Array([...signature, ...welcome]) };
     },
     join: async (data, creator) => {
+      if (!me.privatePackage) return false; // already in a room
       const signature = data.slice(0, SIGNATURE), welcome = data.slice(SIGNATURE);
       let joined: m.ClientState;
       try {
@@ -86,6 +95,7 @@ export async function open(name: string): Promise<Mls> {
       }
       state = joined;
       floor = state.groupContext.epoch;
+      forgetKeyPackage(); // only now: a refused invite must leave us able to take the real one
       return true;
     },
     remove: async (fingerprint) => {
