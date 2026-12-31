@@ -97,6 +97,8 @@ Ana sends her fingerprint to joiners over a channel you trust, not through this 
 - The 4-character tag next to a name is a visual hint, not proof of identity.
 - No history, offline delivery or reconnect.
 - Messages still in flight when someone is invited or removed are dropped.
+- Keys refresh about every 10 minutes (`--refresh SECONDS`, at least 60, 0 turns it off). Members propose, the creator commits.
+- While a member's update waits for the creator's commit, nobody who has seen it can send. If the creator is gone, restart.
 - Anyone can connect to the relay and send join requests, so check every fingerprint.
 - The relay can see room names, names in join requests, IP addresses, timing and message sizes.
 - Only the `ts-mls` backend exists. OpenMLS still needs a wrapper.
@@ -105,6 +107,7 @@ Ana sends her fingerprint to joiners over a channel you trust, not through this 
 | Feature | What it takes here |
 |---|---|
 | Encrypted sqlite db ||
+| member self-updating ||
 | Persistent identity | Small: store the signature key |
 | Changed-key warnings and "verified" contacts | Small: a contacts table |
 | Forward secrecy | Mostly there, but old keys must really be deleted from disk |

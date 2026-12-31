@@ -27,15 +27,23 @@ export async function open(name: string): Promise<Mls> {
     cipherSuite,
   });
   let state: m.ClientState;
+  // Private half of the leaf key we proposed, until a commit settles it
+  let proposedKey: Uint8Array | undefined;
+  // Messages from before this epoch were sent to, or by, a different set of members
+  let floor = 0n;
 
   // Leaves sit at even positions in the tree
   const leaves = () =>
     state.ratchetTree.flatMap((node: any, i: number) =>
       i % 2 === 0 && node ? [{ index: i / 2, ...who(node.leaf) }] : []
     );
-  async function commit(proposal: m.Proposal) {
-    const result = await m.createCommit({ context, state, extraProposals: [proposal], ratchetTreeExtension: true });
+  const roster = () => leaves().map((l) => `${l.index}:${l.fingerprint}`).join();
+  async function commit(proposal?: m.Proposal) {
+    const before = roster();
+    const extraProposals = proposal ? [proposal] : [];
+    const result = await m.createCommit({ context, state, extraProposals, ratchetTreeExtension: true });
     state = result.newState;
+    if (roster() !== before) floor = state.groupContext.epoch;
     result.consumed.forEach(m.zeroOutUint8Array);
     return result;
   }
@@ -77,6 +85,7 @@ export async function open(name: string): Promise<Mls> {
         throw new Error("ignored an invite not signed by --creator");
       }
       state = joined;
+      floor = state.groupContext.epoch;
       return true;
     },
     remove: async (fingerprint) => {
@@ -85,6 +94,18 @@ export async function open(name: string): Promise<Mls> {
       const result = await commit({ proposalType: m.defaultProposalTypes.remove, remove: { removed: target.index } });
       return pack(result.commit);
     },
+    // MLS forbids sending while a proposal is waiting to be committed
+    busy: () => Object.keys(state.unappliedProposals).length > 0,
+    // Creator: commit fresh keys. Member: ask the creator to commit a fresh leaf key.
+    refresh: async () => {
+      if (state.privatePath.leafIndex === 0) return { type: "commit", data: pack((await commit()).commit) };
+      if (Object.keys(state.unappliedProposals).length) return null; // one at a time
+      const result = await m.createUpdateProposal({ context, state });
+      state = result.newState;
+      proposedKey = result.newLeafKeypair.hpkePrivateKey;
+      result.consumed.forEach(m.zeroOutUint8Array);
+      return { type: "proposal", data: pack(result.message) };
+    },
     encrypt: async (line) => {
       const result = await m.createApplicationMessage({ context, state, message: utf8(line) });
       state = result.newState;
@@ -92,25 +113,60 @@ export async function open(name: string): Promise<Mls> {
       return pack(result.message);
     },
     receive: async (data) => {
-      // Only the creator (leaf 0) may change membership
-      const callback: m.IncomingMessageCallback = (i) =>
-        i.kind === "commit" && i.senderLeafIndex === 0 ? "accept" : "reject";
-      // ts-mls can still decrypt recent epochs, but their leaf numbers may belong to
-      // someone else by now, or to a removed member. Only take the current epoch.
       const msg = unpack(data);
-      if (msg.privateMessage && msg.privateMessage.epoch !== state.groupContext.epoch) {
-        throw new Error("dropped a message from an old epoch");
-      }
-      const result = await m.processMessage({ context, state, message: msg, callback });
-      state = result.newState;
+      const sealed = msg.privateMessage;
+      // A proposal that lost the race against a commit is dead. Its sender will try again.
+      if (sealed?.contentType === m.contentTypes.proposal && sealed.epoch < state.groupContext.epoch) return null;
+      // ts-mls can still decrypt recent epochs. That is only safe if the members are unchanged,
+      // otherwise a leaf number may now belong to someone else, or the sender may be gone.
+      if (sealed && sealed.epoch < floor) throw new Error("dropped a message from before a membership change");
+
+      const own = state.privatePath.leafIndex;
+      const privateKeys: Record<number, Uint8Array> = { ...state.privatePath.privateKeys };
+      // The creator (leaf 0) alone commits. Members may only propose replacing their own key.
+      const callback: m.IncomingMessageCallback = (i) => {
+        if (i.kind === "proposal") {
+          const { proposal, senderLeafIndex } = i.proposal;
+          return proposal.proposalType === m.defaultProposalTypes.update && senderLeafIndex !== 0 ? "accept" : "reject";
+        }
+        if (i.senderLeafIndex !== 0) return "reject";
+        // If this commit includes our update, ts-mls needs the new private key to open it.
+        // It reads privateKeys after this callback returns. Leaf n is node 2n.
+        const mine = i.proposals.some((p) =>
+          p.proposal.proposalType === m.defaultProposalTypes.update && p.senderLeafIndex === own
+        );
+        if (mine && proposedKey) privateKeys[own * 2] = proposedKey;
+        return "accept";
+      };
+
+      const before = roster(), epoch = state.groupContext.epoch;
+      const attempt = { ...state, privatePath: { ...state.privatePath, privateKeys } };
+      const result = await m.processMessage({ context, state: attempt, message: msg, callback });
+      // Only adopt the trial key map if the epoch moved on
+      state = result.newState.groupContext.epoch === epoch
+        ? { ...result.newState, privatePath: state.privatePath }
+        : result.newState;
       result.consumed.forEach(m.zeroOutUint8Array);
       if (state.groupActiveState.kind === "removedFromGroup") throw new Error("you were removed from the room");
-      if (result.kind !== "applicationMessage") {
-        if (result.actionTaken === "reject") throw new Error("rejected a membership change not made by the creator");
-        return null;
+      if (result.kind === "applicationMessage") {
+        const from = leaves().find((l) => l.index === result.senderLeafIndex);
+        return { from: from?.name ?? "?", fingerprint: from?.fingerprint ?? "?", text: text(result.message) };
       }
-      const from = leaves().find((l) => l.index === result.senderLeafIndex);
-      return { from: from?.name ?? "?", fingerprint: from?.fingerprint ?? "?", text: text(result.message) };
+      if (result.actionTaken === "reject") throw new Error("rejected a membership change not made by the creator");
+      if (state.groupContext.epoch !== epoch) {
+        proposedKey = undefined;
+        if (roster() !== before) floor = state.groupContext.epoch;
+      } else if (own === 0 && Object.keys(state.unappliedProposals).length) {
+        // Commit a member's update at once, so nobody stays blocked
+        try {
+          return { commit: pack((await commit()).commit) };
+        } catch {
+          // A bad proposal. Commit without it, which also clears it from everyone else.
+          state = { ...state, unappliedProposals: {} };
+          return { commit: pack((await commit()).commit) };
+        }
+      }
+      return null;
     },
   };
 }

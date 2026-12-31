@@ -8,12 +8,14 @@ const room = async () => {
   return { ana, bo, cy };
 };
 
+const text = async (got: Promise<unknown>) => (await got as { text?: string })?.text;
+
 Deno.test("invite, chat, remove", async () => {
   const { ana, bo, cy } = await room();
   const first = await ana.invite(await bo.keyPackage());
   assert.equal(await bo.join(first.welcome, ana.fingerprint()), true);
-  assert.equal((await ana.receive(await bo.encrypt("hi")))?.text, "hi");
-  assert.equal((await bo.receive(await ana.encrypt("yo")))?.text, "yo");
+  assert.equal(await text(ana.receive(await bo.encrypt("hi"))), "hi");
+  assert.equal(await text(bo.receive(await ana.encrypt("yo"))), "yo");
 
   const second = await ana.invite(await cy.keyPackage());
   await bo.receive(second.commit);
@@ -23,7 +25,7 @@ Deno.test("invite, chat, remove", async () => {
   await cy.receive(removal);
   await assert.rejects(bo.receive(removal), /removed/);
   const later = await ana.encrypt("bo is gone");
-  assert.equal((await cy.receive(later))?.text, "bo is gone");
+  assert.equal(await text(cy.receive(later)), "bo is gone");
   await assert.rejects(bo.receive(later));
 });
 
@@ -64,7 +66,7 @@ Deno.test("an invite from a removed member is refused", async () => {
   assert.equal(await bo.join(real.welcome, ana.fingerprint()), true);
 });
 
-Deno.test("old-epoch messages are dropped", async () => {
+Deno.test("messages from before a membership change are dropped", async () => {
   const { ana, bo, cy } = await room();
   await bo.join((await ana.invite(await bo.keyPackage())).welcome, ana.fingerprint());
 
@@ -73,9 +75,67 @@ Deno.test("old-epoch messages are dropped", async () => {
   await ana.remove(bo.fingerprint());
   // Bo never saw the removal and keeps sending
   const late = await bo.encrypt("still here");
-  await assert.rejects(ana.receive(late), /old epoch/);
+  await assert.rejects(ana.receive(late), /membership change/);
   await ana.invite(await cy.keyPackage());
-  await assert.rejects(ana.receive(held), /old epoch/);
+  await assert.rejects(ana.receive(held), /membership change/);
+});
+
+const trio = async () => {
+  const { ana, bo, cy } = await room();
+  await bo.join((await ana.invite(await bo.keyPackage())).welcome, ana.fingerprint());
+  const second = await ana.invite(await cy.keyPackage());
+  await bo.receive(second.commit);
+  await cy.join(second.welcome, ana.fingerprint());
+  return { ana, bo, cy };
+};
+
+Deno.test("members and creator refresh their keys", async () => {
+  const { ana, bo, cy } = await trio();
+  for (const who of [bo, cy, bo]) {
+    const update = (await who.refresh())!;
+    assert.equal(update.type, "proposal");
+    const other = who === bo ? cy : bo;
+    await other.receive(update.data);
+    const reply = await ana.receive(update.data) as { commit: Uint8Array };
+    assert.equal(who.busy(), true);
+    await who.receive(reply.commit);
+    await other.receive(reply.commit);
+    assert.equal(who.busy(), false);
+    assert.equal(await text(cy.receive(await bo.encrypt("hi"))), "hi");
+    assert.equal(await text(bo.receive(await ana.encrypt("yo"))), "yo");
+  }
+  const own = (await ana.refresh())!;
+  assert.equal(own.type, "commit");
+  await bo.receive(own.data);
+  await cy.receive(own.data);
+  assert.equal(await text(bo.receive(await cy.encrypt("still works"))), "still works");
+});
+
+Deno.test("a key refresh does not drop messages in flight", async () => {
+  const { ana, bo, cy } = await trio();
+  const held = await bo.encrypt("in flight");
+  const own = (await ana.refresh())!;
+  await cy.receive(own.data);
+  assert.equal(await text(ana.receive(held)), "in flight");
+  assert.equal(await text(cy.receive(held)), "in flight");
+});
+
+Deno.test("an update that loses the race is ignored and can be retried", async () => {
+  const { ana, bo, cy } = await trio();
+  const own = (await ana.refresh())!;
+  const late = (await bo.refresh())!; // sent before Bo saw the commit
+  await cy.receive(own.data);
+  assert.equal(await ana.receive(late.data), null);
+  assert.equal(await cy.receive(late.data), null);
+  await bo.receive(own.data);
+  assert.equal(bo.busy(), false);
+
+  const retry = (await bo.refresh())!;
+  await cy.receive(retry.data);
+  const reply = await ana.receive(retry.data) as { commit: Uint8Array };
+  await bo.receive(reply.commit);
+  await cy.receive(reply.commit);
+  assert.equal(await text(cy.receive(await bo.encrypt("ok"))), "ok");
 });
 
 Deno.test("relay limits room size", async () => {

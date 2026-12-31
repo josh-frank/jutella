@@ -17,7 +17,10 @@ export interface Mls {
   join(welcome: Uint8Array, creator: string): Promise<boolean>; // false: meant for someone else
   remove(fingerprint: string): Promise<Uint8Array>; // returns a commit
   encrypt(text: string): Promise<Uint8Array>;
-  receive(data: Uint8Array): Promise<{ from: string; fingerprint: string; text: string } | null>; // null: commit
+  // A chat message, a commit we must send on (creator only), or nothing to show
+  receive(data: Uint8Array): Promise<{ from: string; fingerprint: string; text: string } | { commit: Uint8Array } | null>;
+  busy(): boolean; // true: encrypt would fail until the next commit
+  refresh(): Promise<{ type: "commit" | "proposal"; data: Uint8Array } | null>; // rotate our keys
 }
 
 const BACKENDS: Record<string, () => Promise<{ open(name: string): Promise<Mls> }>> = {
@@ -33,10 +36,15 @@ const { values: args } = parseArgs({
     creator: { type: "string" },
     mls: { type: "string", default: "ts-mls" },
     relay: { type: "string", default: "ws://127.0.0.1:8765" },
+    refresh: { type: "string", default: "600" }, // seconds between key updates, 0 turns them off
   },
 });
-if (!args.name || !args.room || (!args.create && !args.creator) || !Object.hasOwn(BACKENDS, args.mls)) {
-  console.error("usage: jutella --name N --room R (--create | --creator FINGERPRINT) [--mls ts-mls] [--relay URL]");
+const every = Number(args.refresh);
+if (
+  !args.name || !args.room || (!args.create && !args.creator) || !Object.hasOwn(BACKENDS, args.mls) ||
+  !(every === 0 || (every >= 60 && every <= 86400)) // faster would hit the rate limit
+) {
+  console.error("usage: jutella --name N --room R (--create | --creator FINGERPRINT) [--mls ts-mls] [--relay URL] [--refresh 0|60..86400]");
   Deno.exit(1);
 }
 
@@ -74,7 +82,7 @@ const pace = async () => {
 const send = (type: string, data?: Uint8Array) => {
   refill();
   tokens--;
-  ws.send(JSON.stringify({ v: 2, room: args.room, type, data: data && Buffer.from(data).toString("base64") }));
+  ws.send(JSON.stringify({ v: 3, room: args.room, type, data: data && Buffer.from(data).toString("base64") }));
 };
 
 // MLS state changes must happen one at a time
@@ -96,7 +104,7 @@ ws.onopen = () =>
 ws.onmessage = (event) =>
   serial(async () => {
     const msg = JSON.parse(event.data);
-    if (msg.v !== 2) throw new Error("protocol mismatch, please upgrade");
+    if (msg.v !== 3) throw new Error("protocol mismatch, please upgrade");
     const data = new Uint8Array(Buffer.from(msg.data ?? "", "base64"));
 
     if (msg.type === "keypackage" && args.create) {
@@ -109,9 +117,10 @@ ws.onmessage = (event) =>
         console.log("joined. Check these fingerprints with their owners:");
         for (const p of mls.members()) console.log(`  ${clean(p.name)}: ${p.fingerprint}`);
       }
-    } else if ((msg.type === "commit" || msg.type === "message") && joined) {
+    } else if (["commit", "proposal", "message"].includes(msg.type) && joined) {
       const m = await announce(() => mls.receive(data));
-      if (m) console.log(`${clean(m.from)} [${m.fingerprint.slice(0, 4)}]: ${clean(m.text)}`);
+      if (m && "commit" in m) send("commit", m.commit);
+      else if (m) console.log(`${clean(m.from)} [${m.fingerprint.slice(0, 4)}]: ${clean(m.text)}`);
     }
   });
 
@@ -120,11 +129,28 @@ ws.onclose = () => {
   Deno.exit(0);
 };
 
+if (every) {
+  // Jitter, so members don't all propose at once
+  const tick = () =>
+    setTimeout(async () => {
+      await pace();
+      await serial(async () => {
+        if (!joined || ws.readyState !== WebSocket.OPEN || mls.members().length < 2) return;
+        const update = await mls.refresh();
+        if (update) send(update.type, update.data);
+      });
+      tick();
+    }, every * 1000 * (0.8 + Math.random() * 0.4));
+  tick();
+}
+
 const lines = createInterface({ input: process.stdin });
 
 // Only the room creator changes membership, so commits never collide
 for await (const line of lines) {
   await pace(); // outside the queue, so incoming messages keep flowing
+  // Give a pending key update a few seconds to be committed
+  for (let i = 0; joined && mls.busy() && i < 50; i++) await new Promise((done) => setTimeout(done, 100));
   await serial(async () => {
     const [cmd, ...rest] = line.split(" ");
     const arg = rest.join("");
